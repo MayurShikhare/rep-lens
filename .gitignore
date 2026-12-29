@@ -1,0 +1,36 @@
+# Dependencies and build output
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+
+# Secrets and machine-local configuration
+.env
+.env.*
+!.env.example
+!.env.*.example
+.infisical.json
+.infisical.yaml
+.infisical.yml
+.aws/
+.codex/
+.agents/
+*.pem
+*.key
+
+# Uploaded videos, analysis artifacts, and local verification
+.data/
+tmp/
+verification/
+analysis/models/
+analysis/fixtures/
+analysis/output/
+*.mp4
+*.mov
+*.m4v
+*.webm
+*.onnx
+
+# OS/editor and log files
+.DS_Store
+*.log
