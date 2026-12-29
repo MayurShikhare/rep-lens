@@ -1,0 +1,75 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { Pool } from 'pg';
+import { AzureJobQueue, decodeQueueMessage, encodeQueueMessage, validateBlobKey } from '../server/data/azure.js';
+import { createPostgresRepository } from '../server/data/postgres.js';
+import { dispatchPending } from '../server/data/dispatch.js';
+import { purgeExpiredJobs } from '../server/data/retention.js';
+import type { StoredJob } from '../server/data/contracts.js';
+import type { QueueClient } from '@azure/storage-queue';
+
+test('queue envelopes and blob keys reject malformed or escaping identifiers',()=>{
+ assert.equal(decodeQueueMessage(encodeQueueMessage('abc-123')),'abc-123');
+ for(const value of ['bad','e30=',Buffer.from('{"v":2,"jobId":"abc"}').toString('base64')])assert.throws(()=>decodeQueueMessage(value));
+ for(const key of ['../private','jobs/a/../b','jobs/a//b','jobs/a/./b'])assert.throws(()=>validateBlobKey(key));
+ validateBlobKey('jobs/a/attempts/1/evidence.json');
+});
+test('queue renewal uses newest receipt for acknowledgement',async()=>{
+ const deleted:string[]=[];
+ const queue=new AzureJobQueue({receiveMessages:async()=>({receivedMessageItems:[{messageId:'m',popReceipt:'old',messageText:encodeQueueMessage('job') }]}),updateMessage:async()=>({popReceipt:'new'}),deleteMessage:async(_id:string,receipt:string)=>{deleted.push(receipt);}} as unknown as QueueClient);
+ const message=await queue.receive(120);assert.ok(message);await queue.ack(await queue.renew(message,120));assert.deepEqual(deleted,['new']);
+});
+test('PostgreSQL ownership, fencing, recovery, retry, concurrency, reassessment and retention', {skip:!process.env.TEST_DATABASE_URL},async()=>{
+ const admin=new Pool({connectionString:process.env.TEST_DATABASE_URL});
+ const schema=`data_test_${randomUUID().replaceAll('-','')}`;
+ await admin.query(`CREATE SCHEMA ${schema}`);
+ const pool=new Pool({connectionString:process.env.TEST_DATABASE_URL,options:`-c search_path=${schema}`});
+ try {
+ await pool.query(await readFile(new URL('../migrations/001_jobs.sql',import.meta.url),'utf8'));
+ const repo=createPostgresRepository(pool,3,1);
+ const make=(id:string):StoredJob=>({job:{id,filename:'test.mp4',status:'queued',progress:0,stage:'queued',createdAt:new Date().toISOString()},ownerId:'alice',inputKey:`jobs/${id}/input`,attempt:0,mode:'full'});
+ await repo.create(make('first'));await repo.create(make('second'));
+ assert.equal(await repo.get('first','bob'),null);
+ const claims=await Promise.all([repo.claim('first',120),repo.claim('second',120)]);
+ assert.equal(claims.filter(Boolean).length,1);
+ const first=claims.find(Boolean)!;const id=first.job.id;const other=id==='first'?'second':'first';
+ assert.ok(first.leaseToken);assert.equal(await repo.heartbeat(id,randomUUID(),120),false);
+ assert.equal((await repo.pendingDispatch(10)).includes(id),false);
+ await pool.query("UPDATE analysis_jobs SET lease_until=now()-interval '1 second' WHERE id=$1",[id]);
+ assert.equal(await repo.save(id,first.leaseToken!,first.job),false);
+ assert.equal(await repo.heartbeat(id,first.leaseToken!,120),false);
+ assert.equal(await repo.retry(id,first.leaseToken!,'stale',1),false);
+ const second=await repo.claim(id,120);assert.ok(second);assert.equal(second.attempt,2);assert.notEqual(second.leaseToken,first.leaseToken);
+ assert.equal(await repo.finish(id,first.leaseToken!,{...first.job,status:'complete'}),false);
+ assert.equal(await repo.retry(id,second.leaseToken!,'transient',1),true);
+ assert.equal(await repo.claim(id,120),null);
+ await pool.query("UPDATE analysis_jobs SET available_at=now()-interval '1 second',dispatch_after=now()-interval '1 second' WHERE id=$1",[id]);
+ const third=await repo.claim(id,120);assert.ok(third);assert.equal(third.attempt,3);
+ assert.equal(await repo.retry(id,third.leaseToken!,'exhausted',1),true);assert.equal((await repo.get(id))!.job.status,'failed');
+ const assessment=await repo.claim(other,120);assert.ok(assessment);
+ const evidence={videoId:other,duration:1,width:1,height:1,frames:[],reps:[],limitations:[],raw:{}};
+ assert.equal(await repo.finish(other,assessment.leaseToken!,{...assessment.job,status:'complete',evidence}),true);
+ assert.equal(await repo.requeueAssessment(other,'bob'),false);assert.equal(await repo.requeueAssessment(other,'alice'),true);assert.equal(await repo.requeueAssessment(other,'alice'),false);
+ const re=await repo.claim(other,120);assert.ok(re);assert.equal(re.attempt,2);assert.equal(re.generation,2);assert.equal(re.mode,'assessment');
+ await repo.finish(other,re.leaseToken!,{...re.job,status:'complete'});
+ await repo.create(make('dispatch'));
+ const sent:string[]=[];const queue={send:async(jobId:string)=>{sent.push(jobId);}} as any;
+ await dispatchPending(repo,queue);assert.deepEqual(sent,['dispatch']);assert.deepEqual(await repo.pendingDispatch(10),[]);
+ await pool.query("UPDATE analysis_jobs SET expires_at=now()-interval '1 second' WHERE id='dispatch'");
+ assert.equal(await repo.get('dispatch','alice'),null);
+ await assert.rejects(()=>purgeExpiredJobs(pool,{deletePrefix:async()=>{throw new Error('storage unavailable');}} as any));
+ assert.equal((await pool.query("SELECT id FROM analysis_jobs WHERE id='dispatch'")).rowCount,1);
+ const prefixes:string[]=[];
+ await purgeExpiredJobs(pool,{deletePrefix:async(prefix:string)=>{prefixes.push(prefix);}} as any);
+ assert.deepEqual(prefixes,['jobs/dispatch/']);assert.equal((await pool.query("SELECT id FROM analysis_jobs WHERE id='dispatch'")).rowCount,0);
+ await repo.create(make('crash'));
+ await pool.query("UPDATE analysis_jobs SET retry_count=2 WHERE id='crash'");
+ const crashed=await repo.claim('crash',120);assert.ok(crashed);
+ await pool.query("UPDATE analysis_jobs SET lease_until=now()-interval '1 second' WHERE id='crash'");
+ assert.equal(await repo.claim('crash',120),null);
+ assert.equal((await repo.get('crash'))!.job.status,'failed');
+ assert.equal(await repo.finish('crash',crashed.leaseToken!,{...crashed.job,status:'complete'}),false);
+ }finally{await pool.end();await admin.query(`DROP SCHEMA ${schema} CASCADE`);await admin.end();}
+});
