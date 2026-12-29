@@ -1,0 +1,9 @@
+import {test} from 'node:test';import assert from 'node:assert/strict';
+import {segmentReps} from '../src/reps.ts';import type {FrameEvidence} from '../src/types.ts';
+function frames(ys:(number|null)[]):FrameEvidence[]{return ys.map((y,i)=>({id:`f-${i}`,timestamp:i*.1,personConfidence:y===null?null:.9,bar:null,limitations:[],landmarks:y===null?[]:[{name:'left_hip',x:.5,y,confidence:.9,kind:'estimated'},{name:'left_ankle',x:.5,y:.9,confidence:.9,kind:'estimated'},{name:'left_shoulder',x:.4,y:y-.2,confidence:.9,kind:'estimated'}]}));}
+const cycle=Array.from({length:31},(_,i)=>.5+.25*Math.sin(Math.PI*i/30)**2);
+test('two movement cycles yield two time-aligned reps',()=>{const f=frames([...cycle,...cycle.slice(1)]);const reps=segmentReps(f,640,480);assert.equal(reps.length,2);assert.ok(Math.abs(reps[0].bottom-1.5)<.2);assert.ok(Math.abs(reps[1].bottom-4.5)<.2);for(const r of reps){assert.ok(r.start!<r.bottom&&r.end!>r.bottom);assert.equal(r.incomplete,false);assert.ok(r.evidenceIds.includes(f.find(f=>f.timestamp===r.bottom)!.id));}});
+test('stationary pose and small jitter do not manufacture reps',()=>{assert.equal(segmentReps(frames(Array(60).fill(.5)),640,480).length,0);assert.equal(segmentReps(frames(cycle.map(y=>.5+(y-.5)*.05)),640,480).length,0);});
+test('missing pose and ankle coverage do not manufacture reps',()=>{assert.equal(segmentReps(frames(Array(40).fill(null)),640,480).length,0);const f=frames(cycle);for(const x of f)x.landmarks=x.landmarks.filter(p=>!p.name.endsWith('ankle'));assert.equal(segmentReps(f,640,480).length,0);});
+test('a gap through the bottom is not bridged into a completed rep',()=>{const ys:(number|null)[]=[...cycle];ys.fill(null,10,22);assert.equal(segmentReps(frames(ys),640,480).length,0);});
+test('cropped descent retains a null start if return is visible',()=>{const r=segmentReps(frames(cycle.slice(10)),640,480);assert.equal(r.length,1);assert.equal(r[0].start,null);assert.equal(r[0].incomplete,true);});
