@@ -1,0 +1,14 @@
+**/node_modules
+.data
+.env
+.env.*
+.git
+.codex
+.agents
+.aws
+verification
+tmp
+analysis/fixtures
+analysis/models
+dist
+*.log

@@ -1,0 +1,19 @@
+# Render with the approved environment/image and database/blob identity configuration.
+# Also configure an independent Blob lifecycle rule deleting jobs/ after eight days.
+location: <approved-region>
+properties:
+  environmentId: <container-apps-environment-resource-id>
+  configuration:
+    triggerType: Schedule
+    replicaTimeout: 900
+    replicaRetryLimit: 1
+    scheduleTriggerConfig:
+      cronExpression: '0 3 * * *'
+      parallelism: 1
+      replicaCompletionCount: 1
+  template:
+    containers:
+      - name: retention
+        image: <registry>/replens:<immutable-tag>
+        command: [node, --import, tsx, server/retention.ts]
+        resources: {cpu: 0.25, memory: 0.5Gi}

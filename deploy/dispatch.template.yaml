@@ -1,0 +1,18 @@
+# Render with the same approved environment/image and database + queue configuration.
+location: <approved-region>
+properties:
+  environmentId: <container-apps-environment-resource-id>
+  configuration:
+    triggerType: Schedule
+    replicaTimeout: 60
+    replicaRetryLimit: 1
+    scheduleTriggerConfig:
+      cronExpression: '* * * * *'
+      parallelism: 1
+      replicaCompletionCount: 1
+  template:
+    containers:
+      - name: dispatcher
+        image: <registry>/replens:<immutable-tag>
+        command: [node, --import, tsx, server/dispatch.ts]
+        resources: {cpu: 0.25, memory: 0.5Gi}

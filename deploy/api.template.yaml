@@ -1,0 +1,37 @@
+# Render placeholders and inject secret references before deployment. Not a deploy command.
+# Merge environment values documented in config/infisical.env.example into env below.
+location: <approved-region>
+properties:
+  managedEnvironmentId: <container-apps-environment-resource-id>
+  configuration:
+    activeRevisionsMode: Single
+    ingress:
+      external: true
+      targetPort: 3001
+      transport: auto
+      allowInsecure: false
+  template:
+    containers:
+      - name: api
+        image: <registry>/replens:<immutable-tag>
+        command: [node, --import, tsx, server/index.ts]
+        resources: {cpu: 0.5, memory: 1Gi}
+        env:
+          - {name: NODE_ENV, value: production}
+          - {name: HOST, value: 0.0.0.0}
+          - {name: DATA_BACKEND, value: azure}
+          - {name: AUTH_MODE, value: clerk}
+        probes:
+          - type: Liveness
+            httpGet: {path: /api/health, port: 3001}
+            initialDelaySeconds: 15
+            periodSeconds: 30
+          - type: Readiness
+            httpGet: {path: /api/health, port: 3001}
+            periodSeconds: 10
+    scale:
+      minReplicas: 0
+      maxReplicas: 2
+      rules:
+        - name: http
+          http: {metadata: {concurrentRequests: '10'}}
